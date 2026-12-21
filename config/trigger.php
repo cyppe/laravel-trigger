@@ -63,20 +63,20 @@ return [
             // once per interval. Zero preserves the legacy per-delivered-event poll.
             'control_poll_interval' => (int) env('TRIGGER_CONTROL_POLL_INTERVAL', 0),
 
-            // Persist the binlog resume position from the busy dispatch path at most
-            // once per this many seconds (heartbeats only fire on an idle stream).
-            // Set to 0 to only checkpoint on heartbeats (previous behavior).
+            // Remember the resume position at transaction boundaries on a busy stream at most once
+            // per this many seconds (heartbeats only arrive while the binlog is idle).
+            // Set to 0 to remember it on heartbeats only (previous behavior).
             'checkpoint_interval' => (int) env('TRIGGER_CHECKPOINT_INTERVAL', 5),
 
-            // legacy: resume from the existing per-event checkpoint.
+            // legacy: resume from the checkpoint remembered at transaction boundaries and on heartbeats.
             // shadow: keep legacy resume behavior and populate a separate checkpoint
             // only at confirmed transaction boundaries.
             // safe: resume only from the transaction-boundary checkpoint and fail
             // closed when it is missing. Roll out shadow before safe.
             'checkpoint_mode' => env('TRIGGER_CHECKPOINT_MODE', 'legacy'),
 
-            // How long a legacy resume position stays valid. Transaction-safe
-            // cursors never expire because stale is safer than absent.
+            // How long a legacy resume position is kept, in seconds; 0 keeps it forever.
+            // Transaction-safe cursors never expire because stale is safer than absent.
             'checkpoint_ttl' => (int) env('TRIGGER_CHECKPOINT_TTL', 86400),
 
             // MySQL session variables to apply on connect (for the metadata connection).

@@ -38,13 +38,17 @@ final class TriggerCheckpointTest extends TestCase
         Cache::flush();
     }
 
-    public function testLegacyModeRemainsTheDefault(): void
+    public function testLegacyModeRemainsTheDefaultAndRemembersOnlyTransactionBoundaries(): void
     {
         $trigger = $this->trigger('legacy-default', []);
 
         $trigger->dispatch($this->tableMapEvent('120'));
 
-        self::assertSame('120', $trigger->getCurrent()?->getBinLogPosition());
+        self::assertNull($trigger->getCurrent());
+
+        $trigger->dispatch($this->xidEvent('240'));
+
+        self::assertSame('240', $trigger->getCurrent()?->getBinLogPosition());
     }
 
     public function testAbsentLegacyCheckpointStillStartsFromTheStreamHead(): void

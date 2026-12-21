@@ -18,7 +18,6 @@ use Huangdijia\Trigger\Contracts\ReplicationFilterProvider;
 use Illuminate\Container\Container;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Support\Arr;
-use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Cache;
 use InvalidArgumentException;
 use LogicException;
@@ -483,6 +482,8 @@ class Trigger
 
     /**
      * Get current.
+     *
+     * @throws LogicException when a checkpoint is stored but cannot be resumed from
      */
     public function getCurrent(): ?BinLogCurrent
     {
@@ -501,6 +502,13 @@ class Trigger
         if (is_string($cache)) {
             try {
                 $current = @unserialize($cache, ['allowed_classes' => [BinLogCurrent::class]]);
+
+                // the file name and position must be usable to resume, or the start fails and clears the checkpoint
+                if (! $current instanceof BinLogCurrent
+                    || $current->getBinFileName() === ''
+                    || ! ctype_digit($current->getBinLogPosition())) {
+                    $current = false;
+                }
             } catch (Throwable) {
                 $current = false;
             }
@@ -617,42 +625,34 @@ class Trigger
 
         $this->fire($events, $event);
 
-        // Checkpoint AFTER the event has been fully processed so a restart
-        // replays (at-least-once) instead of skipping (at-most-once).
+        // after the event's handlers ran (queued ones are pushed, not finished), so a restart replays it rather than skipping it
         $this->checkpoint($event);
     }
 
     /**
-     * Remember the stream position from the dispatch path, throttled.
+     * Remember the resume position from the dispatch path at transaction boundaries.
      *
-     * MySQL only emits heartbeat events while the whole binlog is silent, so
-     * on a busy stream the heartbeat-driven rememberCurrent() never runs: the
-     * checkpoint freezes at the position where the load began and eventually
-     * expires. A process restart during a long catch-up then resumes from the
-     * stream head, silently skipping everything between the last processed
-     * event and now. Advancing the checkpoint here keeps the resume position
-     * honest under load; the cache write is throttled to once per
-     * checkpoint_interval seconds. Set checkpoint_interval to 0 to restore
-     * the previous heartbeat-only behavior.
+     * Heartbeats only arrive while the binlog is idle, so on a busy stream the checkpoint stopped advancing
+     * and could expire; a restart then started at the current server position and skipped every event in
+     * between. Only transaction boundaries are used: a position inside a transaction would resume after its
+     * TABLE_MAP event and without the rows already read. The legacy cursor is written at most once per
+     * checkpoint_interval seconds (0 keeps it heartbeat-only); the safe cursor is written in shadow and safe
+     * mode, throttled by the same interval when it is positive.
      */
     public function checkpoint(EventDTO $event): void
     {
-        $interval = (int) $this->getConfig('checkpoint_interval', 5);
-
-        if ($interval <= 0) {
-            if ($this->checkpointMode !== self::CHECKPOINT_MODE_LEGACY) {
-                $this->checkpointSafeCurrent($event, $interval);
-            }
-
+        if (! $this->isTransactionBoundary($event)) {
             return;
         }
 
-        if ($this->checkpointMode !== self::CHECKPOINT_MODE_SAFE) {
+        $interval = (int) $this->getConfig('checkpoint_interval', 5);
+
+        if ($interval > 0 && $this->checkpointMode !== self::CHECKPOINT_MODE_SAFE) {
             $this->checkpointLegacyCurrent($event, $interval);
         }
 
         if ($this->checkpointMode !== self::CHECKPOINT_MODE_LEGACY) {
-            $this->checkpointSafeCurrent($event, $interval);
+            $this->checkpointSafePosition($event->getEventInfo()->binLogCurrent, $interval);
         }
     }
 
@@ -896,15 +896,6 @@ class Trigger
         $this->rememberCurrent($event->getEventInfo()->binLogCurrent);
     }
 
-    private function checkpointSafeCurrent(EventDTO $event, int $interval): void
-    {
-        if (! $this->isSafeCheckpointBoundary($event)) {
-            return;
-        }
-
-        $this->checkpointSafePosition($event->getEventInfo()->binLogCurrent, $interval);
-    }
-
     private function checkpointSafePosition(BinLogCurrent $binLogCurrent, ?int $interval = null): void
     {
         if ($this->checkpointMode === self::CHECKPOINT_MODE_LEGACY) {
@@ -922,24 +913,6 @@ class Trigger
         $this->lastSafeCheckpointAt = $now;
 
         $this->rememberSafeCurrent($binLogCurrent);
-    }
-
-    private function isSafeCheckpointBoundary(EventDTO $event): bool
-    {
-        if ($event instanceof XidDTO) {
-            return true;
-        }
-
-        if (! $event instanceof QueryDTO) {
-            return false;
-        }
-
-        $query = rtrim(trim($event->query), "; \t\n\r\0\x0B");
-
-        return preg_match(
-            '/^(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s+AND\s+(?:NO\s+)?CHAIN)?(?:\s+(?:NO\s+)?RELEASE)?$/i',
-            $query,
-        ) === 1;
     }
 
     private function resolveCheckpointMode(): string
@@ -968,11 +941,16 @@ class Trigger
             return;
         }
 
-        $this->cache->put(
-            $cacheKey,
-            serialize($binLogCurrent),
-            Carbon::now()->addSeconds((int) $this->getConfig('checkpoint_ttl', 86400)),
-        );
+        $ttl = (int) $this->getConfig('checkpoint_ttl', 86400);
+
+        // put() deletes the key for a TTL of 0 or less, so treat that as "never expire"
+        if ($ttl <= 0) {
+            $this->cache->forever($cacheKey, serialize($binLogCurrent));
+
+            return;
+        }
+
+        $this->cache->put($cacheKey, serialize($binLogCurrent), $ttl);
     }
 
     private function applySessionVariables(?Connection $connection): void
@@ -1020,6 +998,29 @@ class Trigger
                 // Ignore session variable failures (permission/unsupported variables).
             }
         }
+    }
+
+    /**
+     * An XID event ends an InnoDB transaction; a COMMIT or ROLLBACK query ends one on a non-transactional
+     * engine. Positions after these are safe to resume from.
+     */
+    private function isTransactionBoundary(EventDTO $event): bool
+    {
+        if ($event instanceof XidDTO) {
+            return true;
+        }
+
+        if (! $event instanceof QueryDTO) {
+            return false;
+        }
+
+        // a whole COMMIT or ROLLBACK statement; ROLLBACK TO SAVEPOINT stays inside the transaction
+        $query = rtrim(trim($event->query), "; \t\n\r\0\x0B");
+
+        return preg_match(
+            '/^(?:COMMIT|ROLLBACK)(?:\s+WORK)?(?:\s+AND\s+(?:NO\s+)?CHAIN)?(?:\s+(?:NO\s+)?RELEASE)?$/i',
+            $query,
+        ) === 1;
     }
 
     private function keepalive(): void
