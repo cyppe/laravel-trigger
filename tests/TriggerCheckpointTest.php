@@ -138,7 +138,7 @@ final class TriggerCheckpointTest extends TestCase
         });
 
         try {
-            $trigger->dispatch($this->updateRowsEvent('220'));
+            $trigger->dispatch($this->xidEvent('220'));
             self::fail('The capture callback should have failed.');
         } catch (RuntimeException $exception) {
             self::assertSame('capture failed', $exception->getMessage());

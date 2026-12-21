@@ -289,6 +289,18 @@ final class TriggerIngestionFeaturesTest extends TestCase
 
         self::assertSame([[ConstEventType::XID_EVENT->value, null, false]], $observed);
         self::assertSame('240', $this->safePosition($name));
+        self::assertSame('240', $trigger->getCurrent()?->getBinLogPosition());
+    }
+
+    public function testIgnoredXidInSafeModeLeavesTheLegacyCursorAlone(): void
+    {
+        $name = 'raw-observer-safe';
+        $trigger = $this->trigger($name, ['checkpoint_mode' => 'safe']);
+
+        $trigger->handleProcessedEvent($this->eventInfo(ConstEventType::XID_EVENT, '240'), null, false);
+
+        self::assertSame('240', $this->safePosition($name));
+        self::assertNull(Cache::get("triggers:{$name}:replication"));
     }
 
     public function testProcessedObserverFailureDoesNotAdvanceSafeCursor(): void
@@ -313,6 +325,7 @@ final class TriggerIngestionFeaturesTest extends TestCase
         }
 
         self::assertNull(Cache::get("triggers:{$name}:replication:safe"));
+        self::assertNull($trigger->getCurrent());
     }
 
     public function testUnsupportedMutationEventsFailClosedBeforeObserversOrCheckpoints(): void

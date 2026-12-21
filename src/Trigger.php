@@ -424,6 +424,13 @@ class Trigger
         }
 
         if ($eventInfo->type === ConstEventType::XID_EVENT->value) {
+            // a filtered XID never reaches checkpoint(), so the legacy cursor would otherwise wait for an idle-stream heartbeat
+            $interval = (int) $this->getConfig('checkpoint_interval', 5);
+
+            if ($interval > 0 && $this->checkpointMode !== self::CHECKPOINT_MODE_SAFE) {
+                $this->checkpointLegacyCurrent($eventInfo->binLogCurrent, $interval);
+            }
+
             $this->checkpointSafePosition($eventInfo->binLogCurrent);
         }
     }
@@ -648,7 +655,7 @@ class Trigger
         $interval = (int) $this->getConfig('checkpoint_interval', 5);
 
         if ($interval > 0 && $this->checkpointMode !== self::CHECKPOINT_MODE_SAFE) {
-            $this->checkpointLegacyCurrent($event, $interval);
+            $this->checkpointLegacyCurrent($event->getEventInfo()->binLogCurrent, $interval);
         }
 
         if ($this->checkpointMode !== self::CHECKPOINT_MODE_LEGACY) {
@@ -883,7 +890,7 @@ class Trigger
         return array_values(array_unique($normalized));
     }
 
-    private function checkpointLegacyCurrent(EventDTO $event, int $interval): void
+    private function checkpointLegacyCurrent(BinLogCurrent $binLogCurrent, int $interval): void
     {
         $now = time();
 
@@ -893,7 +900,7 @@ class Trigger
 
         $this->lastCheckpointAt = $now;
 
-        $this->rememberCurrent($event->getEventInfo()->binLogCurrent);
+        $this->rememberCurrent($binLogCurrent);
     }
 
     private function checkpointSafePosition(BinLogCurrent $binLogCurrent, ?int $interval = null): void
